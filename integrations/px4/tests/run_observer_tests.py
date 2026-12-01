@@ -93,6 +93,33 @@ def main():
         data, _ = run(executable, root, "invalid", {"AEROTWIN_GPS_CONTEXT": str(invalid)})
         assert not data
         checks += 1
+        for override in (
+            {"AEROTWIN_GPS_FIFO": "/missing/fifo"},
+            {"AEROTWIN_GPS_FIFO": "/dev/null"},
+        ):
+            data, _ = run(executable, root, "invalid", override)
+            assert not data
+            checks += 1
+        no_reader = root / "no-reader.fifo"
+        os.mkfifo(no_reader)
+        data, _ = run(executable, root, "invalid", {"AEROTWIN_GPS_FIFO": str(no_reader)})
+        assert not data
+        checks += 1
+        # A full nonblocking FIFO deterministically prevents the writer header commit.
+        full = root / "full.fifo"
+        os.mkfifo(full)
+        full_fd = os.open(full, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            while True:
+                try:
+                    os.write(full_fd, b"x" * 4096)
+                except BlockingIOError:
+                    break
+            data, _ = run(executable, root, "invalid", {"AEROTWIN_GPS_FIFO": str(full)})
+            assert not data
+        finally:
+            os.close(full_fd)
+        checks += 1
         data, _ = run(executable, root, "normal")
         capture = decode(data)
         assert capture["counters"]["callbacks"] == capture["counters"]["drained"] == 3
@@ -120,6 +147,18 @@ def main():
             == capture["counters"]["enqueued"] + capture["counters"]["overflow"]
         )
         checks += 1
+        for mode in ("active", "abandon"):
+            data, _ = run(executable, root, mode)
+            capture = decode(data)
+            counters = capture["counters"]
+            assert counters["callbacks"] == 1
+            if mode == "active":
+                assert counters["enqueued"] == counters["drained"] == 1
+                assert counters["overflow"] == counters["write_errors"] == 0
+            else:
+                assert counters["enqueued"] == counters["drained"] == 0
+                assert counters["overflow"] == counters["write_errors"] == 1
+            checks += 1
         for options in ({"stalled": True}, {"broken": True}):
             data, elapsed = run(executable, root, "overflow", **options)
             assert elapsed < 8

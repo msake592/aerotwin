@@ -1,5 +1,12 @@
 # M3.3-F.3 — Isolated GPS hook implementation and offline verification
 
+**F.4 lifecycle repair addendum:** the subsequently authorized bounded repair
+covers observer state and all GZBridge-owned Transport callbacks. A distinct
+corrected runtime was incrementally built and verified offline; see the
+[repair report](m3-gps-callback-lifecycle-repair.md). Historical findings and
+identities below are preserved. GPS/M3.4 remain BLOCKED, attempts 0/2;
+no live execution is authorized by this repair.
+
 Status: **implementation/build/offline package complete for review**.
 GPS qualification and **M3.4 production readiness remain BLOCKED**.
 Zero live qualification attempts consumed. No SITL, Gazebo simulation, ROS GPS

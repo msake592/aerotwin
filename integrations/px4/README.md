@@ -5,12 +5,13 @@ PX4 tree or a production AeroTwin adapter. See the
 [F.3 implementation report](../../docs/reports/m3-gps-hook-implementation.md) and
 [F.4 execution gate](../../docs/guides/m3-gps-hook-qualification.md).
 
-**Live execution is blocked by F.4 review finding R1:** unsubscribe does not
-quiesce active or already-selected callbacks before observer state is freed.
-The unchanged patch/snapshot are review artifacts. Do not run qualification
-or repeat firmware builds without the required repair approval. See the
-[final gate](../../docs/reports/m3-gps-acquisition-final-gate.md).
-The build commands below document the historical F.3 reproduction procedure.
+**F.4 bounded lifecycle repair:** the corrected patch covers all 14 subscriptions
+owned by GZBridge and its ESC/wheel/gimbal helpers, plus observer tickets and
+shutdown. See [ADR 0012](../../docs/adr/0012-gzbridge-callback-lifetime.md) and the
+[repair report](../../docs/reports/m3-gps-callback-lifecycle-repair.md) for the
+ownership proof, checksums and distinct corrected runtime. Original F.3/F.4
+artifacts remain preserved. GPS/M3.4 are BLOCKED; attempts remain 0/2. This
+corrective package authorizes no live or overhead run.
 
 The patch applies only to PX4
 `d6f12ad1c4f70ad3230afd7d86e971421e02fef4`. Use an isolated copy of the retained
@@ -34,7 +35,7 @@ ninja -C build/px4_sitl_default -n modules__simulation__gz_bridge px4
 Review the dry plan before compiling. Stop on a missing cache, mismatched pins,
 package provenance, broad unrelated recompilation or required clean rebuild.
 Preserve mtimes of byte-identical copied inputs; do not backdate modified code.
-The historical F.3 targets, requiring separate build approval now, are:
+The authorized isolated incremental repair targets (never clean/full) are:
 
 ```sh
 cmake --build build/px4_sitl_default --target modules__simulation__gz_bridge --parallel 2
@@ -106,7 +107,7 @@ The sink writes an exclusive regular evidence file outside PX4 and validates
 framing on close. The PX4 writer uses nonblocking, PIPE_BUF-sized writes; SIGPIPE
 is blocked only in that writer thread. A failed/slow/disconnected sink invalidates
 capture without blocking GPS processing or terminating PX4. The writer drains
-for up to two host seconds after quiescence; a failed final write means missing
+for up to two host seconds after admitted producers finish; a failed final write means missing
 footer and invalid evidence. A filesystem-stalled sink can be terminated by its
 owner without unsafe PX4 thread cancellation. Sink timeout is bounded to 180
 wall seconds and size to 64 MiB; partial evidence is retained.
@@ -116,11 +117,20 @@ is an explicitly counted loss; there is no retry loop, callback mutex, allocatio
 hashing or file I/O. Capacity is 8,192 records, slots <256 bytes. Consumer alone
 advances tail; release/acquire slot generations protect reuse. A callback cannot
 wait for another producer. Conservative high-water or timing maxima saturate
-on diagnostic update contention rather than understate a bound. Shutdown requires
-subscription quiescence before joining the writer. The retained topology has
-Gazebo in a separate process; in-process NavSat publishers are outside the
-initial lifecycle contract. F.4 found that the separate-process case is also
-not fenced by unsubscribe. MPSC stress tests do not qualify Transport teardown.
+on diagnostic update contention rather than understate a bound. Transport
+unsubscribe does **not** supply callback quiescence, including separate-process
+receive dispatch. Every registered closure retains an independent gate and
+rejects after closure without reading its target. Shutdown closes bridge
+admission, unsubscribes and waits before object deletion; then observer ticket
+admission closes and drains before the writer/FIFO/state are released. Static
+finish uses ticket-owned state. Abandoned tickets count loss/error. Owner
+start/stop are serialized and stop must not run in a ticket-holding callback.
+
+The gate applies with observation disabled too. It adds atomic/refcount work
+before the original callback HRT statement; post-HRT probes do not capture that
+cost. No live overhead bound or unchanged scheduling is inferred. Worker starts
+are deferred until initialization succeeds, and feedback mutexes exist before
+subscription. Scope remains the existing GZBridge directory.
 
 ## Offline tests
 
@@ -147,3 +157,30 @@ Restore by selecting the original immutable image and its original launch
 manifest after stopping only owned F.3/F.4 containers. Verify the original PX4
 hash; never overwrite its binary or reverse-patch its source. Keep review image,
 patch, raw evidence and provenance independently identifiable.
+
+The same offline checkout must also compile the actual closure mechanism and
+exercise installed Transport without launching a simulator:
+
+```sh
+g++ -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread \
+  -I src/modules/simulation/gz_bridge /evidence/callback_lifecycle_test.cpp \
+  -o /tmp/callback_lifecycle_test
+/tmp/callback_lifecycle_test
+g++ -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread \
+  -I src/modules/simulation/gz_bridge /evidence/transport_lifecycle_test.cpp \
+  $(pkg-config --cflags --libs gz-transport13) -o /tmp/transport_lifecycle_test
+GZ_PARTITION=f4-offline-lifecycle /tmp/transport_lifecycle_test
+```
+
+The driver now retains the original 12 observer cases and adds six active-ticket,
+loss and FIFO-startup failure cases. The standalone gate has five groups,
+including 200 barrier-start races and retained closures after target deletion.
+The installed-Transport case holds a callback across real unsubscribe and then
+invokes the retained wrapper after target/Node destruction.
+
+For the observer and gate harnesses, add `-fsanitize=address,undefined
+-fno-omit-frame-pointer`, then separately `-fsanitize=thread`, to the existing
+compiler commands and run the same tests. Linux GCC passed both on 18 observer
+scenarios and five gate groups. macOS Clang passed both on the five gate groups.
+Prebuilt Transport libraries and whole PX4 were not rebuilt with sanitizers;
+no full-runtime sanitizer claim is made. No sanitizer dependency was installed.

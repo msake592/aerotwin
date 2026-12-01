@@ -446,20 +446,20 @@ supersedes its earlier lifecycle acceptance assumption.
 
 ### M3.3-F.4 — Final GPS acquisition qualification gate
 
-**Engineering package status:** [Review and release decision complete](../reports/m3-gps-acquisition-final-gate.md),
-GPS qualification and M3.4 **BLOCKED**. The mandatory pre-execution review found
-an unfenced callback lifetime during observer shutdown (R1/P1); Transport
-unsubscribe does not wait for copied/active receive handlers. No firmware was
-changed or rebuilt. Zero of two qualification attempts and zero of two approved
-overhead sessions were consumed. No live registration or preservation PASS/FAIL
-is claimed. Final local checks passed 196 Python tests, 230 Debug and 230 Release
-CTest cases, and 12 precompiled native scenarios; those tests do not exercise R1.
+**Engineering package status:** the original [mandatory review](../reports/m3-gps-acquisition-final-gate.md)
+found R1/P1 and stopped before live execution. The subsequently approved
+[bounded lifecycle repair](../reports/m3-gps-callback-lifecycle-repair.md) fences
+all 14 GZBridge-owned subscriptions and retains observer operations through
+teardown. A distinct corrected runtime passed isolated incremental compilation,
+196 Python tests, 230 Debug and 230 Release CTest cases, 18 native observer
+scenarios, callback/Transport tests and the available harness sanitizers.
 
-The consolidated F.2–F.4 package is published for review with this unresolved
-finding. Recommended user decision: approve a narrowly scoped callback-lifetime
-repair and offline re-review before any live execution. Direct noisy Gazebo
-integration remains the broader ADR alternative; no alternative or numbered
-follow-up package starts automatically. No production GPS adapter is authorized.
+GPS qualification and M3.4 remain **BLOCKED**. Attempts stay **0/2**; overhead
+sessions stay **0/2**. Independent acceptance, reviewed capture/ingress provenance,
+pre-HRT admission cost/uncertainty assessment and fresh live execution approval
+remain prerequisites. No production adapter, direct sensor integration or next
+milestone starts automatically. Historical F.2–F.4 evidence remains attributable
+to its original patch and binary.
 Detailed M3.5–M3.8 scopes remain to be approved.
 
 ## M4 — Uncertainty-Aware Autonomous Navigation

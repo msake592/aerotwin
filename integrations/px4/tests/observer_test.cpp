@@ -7,6 +7,7 @@
 #include <iostream>
 #include <thread>
 #include <vector>
+#include <future>
 using namespace aerotwin_gps;
 int main(int argc, char **argv)
 {
@@ -34,7 +35,7 @@ int main(int argc, char **argv)
  Observer observer;
  if (mode == "disabled") {
   unsetenv("AEROTWIN_GPS_OBSERVER"); assert(observer.start("/test"));
-  assert(!observer.enabled() && !observer.begin().active); observer.stop(); return 0;
+  assert(!observer.enabled() && !observer.begin().active); observer.stop(); observer.stop(); return 0;
  }
  if (mode == "invalid") { assert(!observer.start("/test")); return 0; }
  assert(observer.start("/test"));
@@ -42,6 +43,27 @@ int main(int argc, char **argv)
  msg.set_frame_id("gps");
  msg.mutable_header()->mutable_stamp()->set_sec(1);
  auto seq = msg.mutable_header()->add_data(); seq->set_key("seq"); seq->add_value("0");
+ if (mode == "active" || mode == "abandon") {
+  auto ticket = observer.begin();
+  assert(ticket.active && ticket.state.use_count() >= 2);
+  auto retained = std::weak_ptr(ticket.state);
+  std::promise<void> closing;
+  auto closed = closing.get_future();
+  std::atomic<bool> stopped{false};
+  std::thread shutdown([&] { closing.set_value(); observer.stop(); stopped = true; });
+  closed.wait();
+  // enabled=false is published before closing admission, with no sleeps.
+  while (observer.enabled()) { std::this_thread::yield(); }
+  assert(!stopped && !observer.begin().active && !retained.expired());
+  {
+   auto operation = std::move(ticket);
+   if (mode == "active") { Observer::finish(operation, msg, 1000000, nullptr, false, -1); }
+  } // completion or explicit abandonment, then lease release
+  shutdown.join();
+  assert(stopped && retained.expired());
+  observer.stop(); observer.stop();
+  return 0;
+ }
  observer.finish(observer.begin(), msg, 1000000, nullptr, false, -1);
  sensor_gps_s gps{};
  gps.timestamp = gps.timestamp_sample = 1033000;

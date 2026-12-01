@@ -1,5 +1,13 @@
 # M3.3-F.4 — Proposed GPS acquisition qualification execution gate
 
+**Corrected-runtime prerequisite:** use the independently identified bounded
+lifecycle repair only after review acceptance; see the
+[repair report](../reports/m3-gps-callback-lifecycle-repair.md). The repair does
+not authorize live or overhead sessions. Admission now precedes the original HRT
+read; include that unprobed cost in any future overhead/uncertainty review.
+Historical R1 text below describes the superseded F.3 implementation. All frozen
+qualification rules remain unchanged; fresh execution approval is required.
+
 Status: **F.4 review complete; execution stopped at the mandatory defect gate**.
 GPS qualification and M3.4 remain **BLOCKED**. Zero qualification and overhead
 sessions consumed. The [final report](../reports/m3-gps-acquisition-final-gate.md)
@@ -136,7 +144,9 @@ production readiness.
 
 ## Cleanup and stop conditions
 
-Disarm/quiesce subscriptions, drain the owned writer, preserve raw evidence,
+Close bridge admission, unsubscribe, wait for admitted callbacks, then close
+observer admission, wait for tickets, drain/join its writer and release FIFO
+resources. Preserve raw evidence,
 checksums, manifests, readbacks, counters, startup and rejection logs. Stop/remove
 only owned services/processes/network; retain both reference and review snapshots.
 Verify no owned live process remains. On any missing provenance, malformed or
