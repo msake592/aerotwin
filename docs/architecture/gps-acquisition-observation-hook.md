@@ -1,5 +1,12 @@
 # M3.3-F.2 — GPS acquisition observation hook design
 
+**Implementation lifecycle correction:** the original F.3 unsubscribe-quiescence
+claim was invalid. The subsequently approved F.4 repair uses retained closure
+gates for all bridge-owned callbacks and shared-state observer tickets; see
+[ADR 0012](../adr/0012-gzbridge-callback-lifetime.md) and the
+[repair evidence](../reports/m3-gps-callback-lifecycle-repair.md). The historical
+design below is retained; no unsubscribe-quiescence guarantee is assumed.
+
 Status: **design package complete; implementation awaits approval**.
 GPS qualification and **M3.4 production readiness remain BLOCKED**. No firmware
 patch, build, live capture, new adapter or dependency is included. Zero live

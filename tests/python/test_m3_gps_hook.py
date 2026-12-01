@@ -321,15 +321,36 @@ def test_patch_scope_and_compile_gate():
     paths = [
         line.split(" b/", 1)[1] for line in patch.splitlines() if line.startswith("diff --git ")
     ]
-    assert len(paths) == 5
+    assert len(paths) == 13
     assert all(p.startswith("src/modules/simulation/gz_bridge/") for p in paths)
     assert 'option(AEROTWIN_GPS_OBSERVER "Validation-only GPS acquisition observer" OFF)' in patch
     bridge = patch.split("diff --git a/src/modules/simulation/gz_bridge/GZBridge.cpp", 1)[1].split(
         "diff --git", 1
     )[0]
-    assert not any(
-        line.startswith("-") and not line.startswith("---") for line in bridge.splitlines()
+    removed = [
+        line[1:].strip()
+        for line in bridge.splitlines()
+        if line.startswith("-") and not line.startswith("---")
+    ]
+    assert all(
+        "_node.Subscribe(" in line
+        or line
+        in {
+            "_mixing_interface_esc.stop();",
+            "_mixing_interface_servo.stop();",
+            "_mixing_interface_wheel.stop();",
+            "_gimbal.stop();",
+            "",
+            "if (!_mixing_interface_esc.init(_model_name)) {",
+            "if (!_mixing_interface_wheel.init(_model_name)) {",
+            "if (!_gimbal.init(_world_name, _model_name)) {",
+        }
+        for line in removed
     )
+    assert bridge.count("+\tif (!_node.Subscribe(") == 11
+    assert "instance->shutdownCallbacks();" in bridge
+    assert "_callback_gate->close();" in bridge
+    assert "_callback_gate->wait();" in bridge
     added = "\n".join(
         line[1:]
         for line in bridge.splitlines()

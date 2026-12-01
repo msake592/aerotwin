@@ -1,5 +1,12 @@
 # M3.3-F.4 — Final GPS acquisition qualification gate
 
+**F.4 lifecycle repair addendum:** the subsequently authorized bounded repair
+covers observer state and all GZBridge-owned Transport callbacks. A distinct
+corrected runtime was incrementally built and verified offline; see the
+[repair report](m3-gps-callback-lifecycle-repair.md). Historical findings and
+identities below are preserved. GPS/M3.4 remain BLOCKED, attempts 0/2;
+no live execution is authorized by this repair.
+
 Decision: **GPS qualification BLOCKED; M3.4 production readiness BLOCKED**.
 F.4's mandatory implementation review found a material shutdown-lifetime defect
 before execution. **Zero of two qualification attempts and zero of two overhead

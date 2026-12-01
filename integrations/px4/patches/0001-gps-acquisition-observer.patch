@@ -15,34 +15,257 @@ index aa4b1be..f63d184 100644
      target_include_directories(modules__simulation__gz_bridge
          PUBLIC
              ${PX4_GZ_MSGS_BINARY_DIR}
+diff --git a/src/modules/simulation/gz_bridge/CallbackGate.hpp b/src/modules/simulation/gz_bridge/CallbackGate.hpp
+new file mode 100644
+index 0000000..7e380ad
+--- /dev/null
++++ b/src/modules/simulation/gz_bridge/CallbackGate.hpp
+@@ -0,0 +1,63 @@
++// GZBridge-local callback lifetime fence. Transport unsubscribe is not a join.
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <thread>
++#include <utility>
++
++namespace aerotwin_gps {
++class CallbackGate {
++ static constexpr uint64_t Closed = uint64_t{1} << 63;
++ std::atomic<uint64_t> _word{0};
++public:
++ static_assert(std::atomic<uint64_t>::is_always_lock_free, "Callback admission requires lock-free uint64");
++ class Lease {
++  friend class CallbackGate;
++  std::shared_ptr<CallbackGate> _gate;
++  explicit Lease(const std::shared_ptr<CallbackGate> &gate) : _gate(gate) {}
++ public:
++  Lease() = default;
++  Lease(const Lease &) = delete;
++  Lease &operator=(const Lease &) = delete;
++  Lease(Lease &&) = default;
++  Lease &operator=(Lease &&) = delete;
++  ~Lease() { if (_gate) { _gate->_word.fetch_sub(1, std::memory_order_release); } }
++  explicit operator bool() const { return bool(_gate); }
++ };
++ // The caller already owns gate (usually through a retained subscription closure).
++ // One atomic RMW decides admission, with no retry, allocation, lock or I/O.
++ static Lease enter(const std::shared_ptr<CallbackGate> &gate)
++ {
++  const auto previous = gate->_word.fetch_add(1, std::memory_order_acquire);
++  if (previous & Closed) {
++   gate->_word.fetch_sub(1, std::memory_order_release);
++   return {};
++  }
++  return Lease(gate);
++ }
++ void close() { _word.fetch_or(Closed, std::memory_order_acq_rel); }
++ bool closed() const { return (_word.load(std::memory_order_acquire) & Closed) != 0; }
++ void wait() const
++ {
++  // Shutdown holds no Transport, work-item or callback mutex while waiting.
++  // Active callback completion is required; there is no unsafe timeout/free.
++  while ((_word.load(std::memory_order_acquire) & ~Closed) != 0) {
++   std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  }
++ }
++};
++// Handler copies retain the gate, never the target object. The target pointer is
++// used only after admission. Owners close/wait BEFORE delete/member teardown.
++template<typename Object, typename Message>
++std::function<void(const Message &)> guardedCallback(const std::shared_ptr<CallbackGate> &gate,
++  Object *object, void (Object::*callback)(const Message &))
++{
++ return [gate, object, callback](const Message &message) {
++  auto lease = CallbackGate::enter(gate);
++  if (lease) { (object->*callback)(message); }
++ };
++}
++}
 diff --git a/src/modules/simulation/gz_bridge/GZBridge.cpp b/src/modules/simulation/gz_bridge/GZBridge.cpp
-index 3ef65e1..ed4cd62 100644
+index 3ef65e1..facb99f 100644
 --- a/src/modules/simulation/gz_bridge/GZBridge.cpp
 +++ b/src/modules/simulation/gz_bridge/GZBridge.cpp
-@@ -57,6 +57,9 @@ GZBridge::~GZBridge()
+@@ -54,9 +54,25 @@ GZBridge::GZBridge(const std::string &world, const std::string &model_name) :
+ 
+ GZBridge::~GZBridge()
+ {
++	shutdownCallbacks(); // fallback for serialized destruction paths
++}
++
++void GZBridge::shutdownCallbacks()
++{
++	_callback_gate->close();
  	for (auto &sub_topic : _node.SubscribedTopics()) {
  		_node.Unsubscribe(sub_topic);
  	}
++	_callback_gate->wait(); // no callback/Transport mutex held here
 +#ifdef AEROTWIN_GPS_OBSERVER
-+	_gps_observer.stop(); // subscriptions quiesced before draining the observer
++	_gps_observer.stop(); // producers finished before writer drain and resource release
 +#endif
++	// Work items share rate_ctrl with the owner; no other Run executes here.
++	_mixing_interface_esc.stop();
++	_mixing_interface_servo.stop();
++	_mixing_interface_wheel.stop();
++	_gimbal.stop();
++	ScheduleClear();
  }
  
  int GZBridge::init()
-@@ -307,6 +310,12 @@ bool GZBridge::subscribeNavsat(bool required)
+@@ -133,7 +149,7 @@ int GZBridge::init()
+ 	}
+ 
+ 	// ESC mixing interface
+-	if (!_mixing_interface_esc.init(_model_name)) {
++	if (!_mixing_interface_esc.init(_model_name, _callback_gate)) {
+ 		PX4_ERR("failed to init ESC output");
+ 		return PX4_ERROR;
+ 	}
+@@ -145,17 +161,21 @@ int GZBridge::init()
+ 	}
+ 
+ 	// Wheel mixing interface
+-	if (!_mixing_interface_wheel.init(_model_name)) {
++	if (!_mixing_interface_wheel.init(_model_name, _callback_gate)) {
+ 		PX4_ERR("failed to init motor output");
+ 		return PX4_ERROR;
+ 	}
+ 
+ 	// Gimbal mixing interface
+-	if (!_gimbal.init(_world_name, _model_name)) {
++	if (!_gimbal.init(_world_name, _model_name, _callback_gate)) {
+ 		PX4_ERR("failed to init gimbal");
+ 		return PX4_ERROR;
+ 	}
+ 
++	// No owned worker is scheduled on an initialization-failure deletion path.
++	_mixing_interface_esc.ScheduleNow();
++	_mixing_interface_servo.ScheduleNow();
++	_mixing_interface_wheel.ScheduleNow();
+ 	ScheduleNow();
+ 	return OK;
+ }
+@@ -164,11 +184,8 @@ void GZBridge::Run()
+ {
+ 	if (should_exit()) {
+ 		ScheduleClear();
++		shutdownCallbacks();
+ 
+-		_mixing_interface_esc.stop();
+-		_mixing_interface_servo.stop();
+-		_mixing_interface_wheel.stop();
+-		_gimbal.stop();
+ 
+ 		exit_and_cleanup();
+ 		return;
+@@ -193,7 +210,7 @@ bool GZBridge::subscribeClock(bool required)
+ {
+ 	std::string clock_topic = "/world/" + _world_name + "/clock";
+ 
+-	if (!_node.Subscribe(clock_topic, &GZBridge::clockCallback, this)) {
++	if (!_node.Subscribe(clock_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::clockCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", clock_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -205,7 +222,7 @@ bool GZBridge::subscribePoseInfo(bool required)
+ {
+ 	std::string world_pose_topic = "/world/" + _world_name + "/pose/info";
+ 
+-	if (!_node.Subscribe(world_pose_topic, &GZBridge::poseInfoCallback, this)) {
++	if (!_node.Subscribe(world_pose_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::poseInfoCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", world_pose_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -217,7 +234,7 @@ bool GZBridge::subscribeImu(bool required)
+ {
+ 	std::string imu_topic = "/world/" + _world_name + "/model/" + _model_name + "/link/base_link/sensor/imu_sensor/imu";
+ 
+-	if (!_node.Subscribe(imu_topic, &GZBridge::imuCallback, this)) {
++	if (!_node.Subscribe(imu_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::imuCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", imu_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -230,7 +247,7 @@ bool GZBridge::subscribeMag(bool required)
+ 	std::string mag_topic = "/world/" + _world_name + "/model/" + _model_name +
+ 				"/link/base_link/sensor/magnetometer_sensor/magnetometer";
+ 
+-	if (!_node.Subscribe(mag_topic, &GZBridge::magnetometerCallback, this)) {
++	if (!_node.Subscribe(mag_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::magnetometerCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", mag_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -243,7 +260,7 @@ bool GZBridge::subscribeOdometry(bool required)
+ 	// odom: /world/$WORLD/model/$MODEL/link/base_link/odometry_with_covariance
+ 	std::string odometry_topic = "/model/" + _model_name + "/odometry_with_covariance";
+ 
+-	if (!_node.Subscribe(odometry_topic, &GZBridge::odometryCallback, this)) {
++	if (!_node.Subscribe(odometry_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::odometryCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", odometry_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -255,7 +272,7 @@ bool GZBridge::subscribeLaserScan(bool required)
+ {
+ 	std::string laser_scan_topic = "/world/" + _world_name + "/model/" + _model_name + "/link/link/sensor/lidar_2d_v2/scan";
+ 
+-	if (!_node.Subscribe(laser_scan_topic, &GZBridge::laserScanCallback, this)) {
++	if (!_node.Subscribe(laser_scan_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::laserScanCallback))) {
+ 		PX4_WARN("failed to subscribe to %s", laser_scan_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -268,7 +285,7 @@ bool GZBridge::subscribeDistanceSensor(bool required)
+ 	std::string lidar_sensor = "/world/" + _world_name + "/model/" + _model_name +
+ 				   "/link/lidar_sensor_link/sensor/lidar/scan";
+ 
+-	if (!_node.Subscribe(lidar_sensor, &GZBridge::laserScantoLidarSensorCallback, this)) {
++	if (!_node.Subscribe(lidar_sensor, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::laserScantoLidarSensorCallback))) {
+ 		PX4_WARN("failed to subscribe to %s", lidar_sensor.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -281,7 +298,7 @@ bool GZBridge::subscribeAirspeed(bool required)
+ 	std::string airspeed_topic = "/world/" + _world_name + "/model/" + _model_name +
+ 				     "/link/airspeed_link/sensor/air_speed/air_speed";
+ 
+-	if (!_node.Subscribe(airspeed_topic, &GZBridge::airspeedCallback, this)) {
++	if (!_node.Subscribe(airspeed_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::airspeedCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", airspeed_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -294,7 +311,7 @@ bool GZBridge::subscribeAirPressure(bool required)
+ 	std::string air_pressure_topic = "/world/" + _world_name + "/model/" + _model_name +
+ 					 "/link/base_link/sensor/air_pressure_sensor/air_pressure";
+ 
+-	if (!_node.Subscribe(air_pressure_topic, &GZBridge::airPressureCallback, this)) {
++	if (!_node.Subscribe(air_pressure_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::airPressureCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", air_pressure_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -307,7 +324,13 @@ bool GZBridge::subscribeNavsat(bool required)
  	std::string nav_sat_topic = "/world/" + _world_name + "/model/" + _model_name +
  				    "/link/base_link/sensor/navsat_sensor/navsat";
  
+-	if (!_node.Subscribe(nav_sat_topic, &GZBridge::navSatCallback, this)) {
 +#ifdef AEROTWIN_GPS_OBSERVER
 +	if (!_gps_observer.start(nav_sat_topic.c_str())) {
 +		PX4_ERR("invalid GPS observer configuration");
 +		return false;
 +	}
 +#endif
- 	if (!_node.Subscribe(nav_sat_topic, &GZBridge::navSatCallback, this)) {
++	if (!_node.Subscribe(nav_sat_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::navSatCallback))) {
  		PX4_ERR("failed to subscribe to %s", nav_sat_topic.c_str());
  		return required ? false : true;
-@@ -713,11 +722,17 @@ void GZBridge::addGpsNoise(double &latitude, double &longitude, double &altitude
+ 	}
+@@ -320,7 +343,7 @@ bool GZBridge::subscribeOpticalFlow(bool required)
+ 	std::string flow_topic = "/world/" + _world_name + "/model/" + _model_name +
+ 				 "/link/flow_link/sensor/optical_flow/optical_flow";
+ 
+-	if (!_node.Subscribe(flow_topic, &GZBridge::opticalFlowCallback, this)) {
++	if (!_node.Subscribe(flow_topic, aerotwin_gps::guardedCallback(_callback_gate, this, &GZBridge::opticalFlowCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", flow_topic.c_str());
+ 		return required ? false : true;
+ 	}
+@@ -713,11 +736,17 @@ void GZBridge::addGpsNoise(double &latitude, double &longitude, double &altitude
  void GZBridge::navSatCallback(const gz::msgs::NavSat &msg)
  {
  	const uint64_t timestamp = hrt_absolute_time();
@@ -60,7 +283,7 @@ index 3ef65e1..ed4cd62 100644
  		return;
  	}
  
-@@ -796,7 +811,13 @@ void GZBridge::navSatCallback(const gz::msgs::NavSat &msg)
+@@ -796,7 +825,13 @@ void GZBridge::navSatCallback(const gz::msgs::NavSat &msg)
  	sensor_gps.vel_ned_valid = true;
  	sensor_gps.satellites_used = _sim_gps_used.get();
  
@@ -74,11 +297,27 @@ index 3ef65e1..ed4cd62 100644
  }
  
  void GZBridge::laserScantoLidarSensorCallback(const gz::msgs::LaserScan &msg)
+@@ -987,6 +1022,7 @@ int GZBridge::task_spawn(int argc, char *argv[])
+ 	_task_id = task_id_is_work_queue;
+ 
+ 	if (instance->init() != PX4_OK) {
++		instance->shutdownCallbacks();
+ 		delete instance;
+ 		_object.store(nullptr);
+ 		_task_id = -1;
 diff --git a/src/modules/simulation/gz_bridge/GZBridge.hpp b/src/modules/simulation/gz_bridge/GZBridge.hpp
-index 9f90f4d..aae6810 100644
+index 9f90f4d..e315224 100644
 --- a/src/modules/simulation/gz_bridge/GZBridge.hpp
 +++ b/src/modules/simulation/gz_bridge/GZBridge.hpp
-@@ -82,6 +82,10 @@
+@@ -37,6 +37,7 @@
+ #include "GZMixingInterfaceServo.hpp"
+ #include "GZMixingInterfaceWheel.hpp"
+ #include "GZGimbal.hpp"
++#include "CallbackGate.hpp"
+ 
+ #include <px4_platform_common/atomic.h>
+ #include <px4_platform_common/defines.h>
+@@ -82,6 +83,10 @@
  // Custom PX4 proto
  #include <opticalflow.pb.h>
  
@@ -89,22 +328,237 @@ index 9f90f4d..aae6810 100644
  using namespace time_literals;
  
  class GZBridge : public ModuleBase<GZBridge>, public ModuleParams, public px4::ScheduledWorkItem
-@@ -105,6 +109,9 @@ public:
+@@ -105,6 +110,11 @@ public:
  	int print_status() override;
  
  private:
++	std::shared_ptr<aerotwin_gps::CallbackGate> _callback_gate{std::make_shared<aerotwin_gps::CallbackGate>()};
++	void shutdownCallbacks();
 +#ifdef AEROTWIN_GPS_OBSERVER
 +	aerotwin_gps::Observer _gps_observer;
 +#endif
  
  	void Run() override;
  
+diff --git a/src/modules/simulation/gz_bridge/GZGimbal.cpp b/src/modules/simulation/gz_bridge/GZGimbal.cpp
+index 4fbccc3..a59a75d 100644
+--- a/src/modules/simulation/gz_bridge/GZGimbal.cpp
++++ b/src/modules/simulation/gz_bridge/GZGimbal.cpp
+@@ -1,7 +1,7 @@
+ // #define DEBUG_BUILD
+ #include "GZGimbal.hpp"
+ 
+-bool GZGimbal::init(const std::string &world_name, const std::string &model_name)
++bool GZGimbal::init(const std::string &world_name, const std::string &model_name, const std::shared_ptr<aerotwin_gps::CallbackGate> &gate)
+ {
+ 	// Gazebo communication
+ 	const std::string gimbal_roll_topic = "/model/" + model_name + "/command/gimbal_roll";
+@@ -31,7 +31,7 @@ bool GZGimbal::init(const std::string &world_name, const std::string &model_name
+ 	const std::string gimbal_imu_topic = "/world/" + world_name + "/model/" + model_name +
+ 					     "/link/camera_link/sensor/camera_imu/imu";
+ 
+-	if (!_node.Subscribe(gimbal_imu_topic, &GZGimbal::gimbalIMUCallback, this)) {
++	if (!_node.Subscribe(gimbal_imu_topic, aerotwin_gps::guardedCallback(gate, this, &GZGimbal::gimbalIMUCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", gimbal_imu_topic.c_str());
+ 		return false;
+ 	}
+@@ -49,17 +49,15 @@ bool GZGimbal::init(const std::string &world_name, const std::string &model_name
+ 		return false;
+ 	}
+ 
+-	pthread_mutex_init(&_node_mutex, nullptr);
+ 
+ 	updateParameters();
+ 
+-	ScheduleOnInterval(200_ms); // @5Hz
+-
+ 	// Schedule on vehicle command messages
+ 	if (!_vehicle_command_sub.registerCallback()) {
+ 		return false;
+ 	}
+ 
++	ScheduleOnInterval(200_ms); // @5Hz; no failing initialization remains
+ 	return true;
+ }
+ 
+@@ -92,6 +90,7 @@ void GZGimbal::Run()
+ 
+ void GZGimbal::stop()
+ {
++	_vehicle_command_sub.unregisterCallback();
+ 	ScheduleClear();
+ }
+ 
+diff --git a/src/modules/simulation/gz_bridge/GZGimbal.hpp b/src/modules/simulation/gz_bridge/GZGimbal.hpp
+index 897c431..59cad62 100644
+--- a/src/modules/simulation/gz_bridge/GZGimbal.hpp
++++ b/src/modules/simulation/gz_bridge/GZGimbal.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "CallbackGate.hpp"
+ 
+ #include <px4_platform_common/module_params.h>
+ #include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
+@@ -37,7 +38,7 @@ private:
+ 	friend class GZBridge;
+ 
+ 	gz::transport::Node &_node;
+-	pthread_mutex_t _node_mutex;
++	pthread_mutex_t _node_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ 	uORB::Subscription _gimbal_device_set_attitude_sub{ORB_ID(gimbal_device_set_attitude)};
+ 	uORB::Subscription _gimbal_controls_sub{ORB_ID(gimbal_controls)};
+@@ -117,7 +118,7 @@ private:
+ 	const uint8_t _gimbal_device_id = 1;	// Gimbal is implemented by the same component: options are 1..6
+ 	uint16_t _gimbal_device_flags = 0;  // GIMBAL_DEVICE_FLAGS
+ 
+-	bool init(const std::string &world_name, const std::string &model_name);
++	bool init(const std::string &world_name, const std::string &model_name, const std::shared_ptr<aerotwin_gps::CallbackGate> &gate);
+ 	void Run() override;
+ 	void stop();
+ 	void gimbalIMUCallback(const gz::msgs::IMU &IMU_data);
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+index f556817..f4423e8 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+@@ -33,13 +33,13 @@
+ 
+ #include "GZMixingInterfaceESC.hpp"
+ 
+-bool GZMixingInterfaceESC::init(const std::string &model_name)
++bool GZMixingInterfaceESC::init(const std::string &model_name, const std::shared_ptr<aerotwin_gps::CallbackGate> &gate)
+ {
+ 
+ 	// ESC feedback: /x500/command/motor_speed
+ 	std::string motor_speed_topic = "/" + model_name + "/command/motor_speed";
+ 
+-	if (!_node.Subscribe(motor_speed_topic, &GZMixingInterfaceESC::motorSpeedCallback, this)) {
++	if (!_node.Subscribe(motor_speed_topic, aerotwin_gps::guardedCallback(gate, this, &GZMixingInterfaceESC::motorSpeedCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", motor_speed_topic.c_str());
+ 		return false;
+ 	}
+@@ -55,9 +55,8 @@ bool GZMixingInterfaceESC::init(const std::string &model_name)
+ 
+ 	_esc_status_pub.advertise();
+ 
+-	pthread_mutex_init(&_node_mutex, nullptr);
+ 
+-	ScheduleNow();
++	// GZBridge schedules this work item only after all initialization succeeds.
+ 
+ 	return true;
+ }
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+index 5ffe105..f8d7270 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+@@ -32,6 +32,7 @@
+  ****************************************************************************/
+ 
+ #pragma once
++#include "CallbackGate.hpp"
+ 
+ #include <lib/mixer_module/mixer_module.hpp>
+ 
+@@ -60,7 +61,7 @@ public:
+ 
+ 	MixingOutput &mixingOutput() { return _mixing_output; }
+ 
+-	bool init(const std::string &model_name);
++	bool init(const std::string &model_name, const std::shared_ptr<aerotwin_gps::CallbackGate> &gate);
+ 
+ 	void stop()
+ 	{
+@@ -76,7 +77,7 @@ private:
+ 	void motorSpeedCallback(const gz::msgs::Actuators &actuators);
+ 
+ 	gz::transport::Node &_node;
+-	pthread_mutex_t _node_mutex;
++	pthread_mutex_t _node_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ 	MixingOutput _mixing_output{"SIM_GZ_EC", MAX_ACTUATORS, *this, MixingOutput::SchedulingPolicy::Auto, false, false};
+ 
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceServo.cpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceServo.cpp
+index ae53bb6..e9ef1d9 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceServo.cpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceServo.cpp
+@@ -125,7 +125,7 @@ bool GZMixingInterfaceServo::init(const std::string &model_name)
+ 
+ 	pthread_mutex_init(&_node_mutex, nullptr);
+ 
+-	ScheduleNow();
++	// GZBridge schedules this work item only after all initialization succeeds.
+ 
+ 	return true;
+ }
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.cpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.cpp
+index 79a57c7..0c69a78 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.cpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.cpp
+@@ -33,12 +33,12 @@
+ 
+ #include "GZMixingInterfaceWheel.hpp"
+ 
+-bool GZMixingInterfaceWheel::init(const std::string &model_name)
++bool GZMixingInterfaceWheel::init(const std::string &model_name, const std::shared_ptr<aerotwin_gps::CallbackGate> &gate)
+ {
+ 
+ 	std::string wheel_speed_topic = "/model/" + model_name + "/command/motor_speed";
+ 
+-	if (!_node.Subscribe(wheel_speed_topic, &GZMixingInterfaceWheel::wheelSpeedCallback, this)) {
++	if (!_node.Subscribe(wheel_speed_topic, aerotwin_gps::guardedCallback(gate, this, &GZMixingInterfaceWheel::wheelSpeedCallback))) {
+ 		PX4_ERR("failed to subscribe to %s", wheel_speed_topic.c_str());
+ 		return false;
+ 	}
+@@ -51,11 +51,10 @@ bool GZMixingInterfaceWheel::init(const std::string &model_name)
+ 		return false;
+ 	}
+ 
+-	pthread_mutex_init(&_node_mutex, nullptr);
+ 
+ 	_wheel_encoders_pub.advertise();
+ 
+-	ScheduleNow();
++	// GZBridge schedules this work item only after all initialization succeeds.
+ 
+ 	return true;
+ }
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.hpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.hpp
+index 7685bd1..5eaf606 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.hpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceWheel.hpp
+@@ -32,6 +32,7 @@
+  ****************************************************************************/
+ 
+ #pragma once
++#include "CallbackGate.hpp"
+ 
+ #include <lib/mixer_module/mixer_module.hpp>
+ 
+@@ -61,7 +62,7 @@ public:
+ 
+ 	MixingOutput &mixingOutput() { return _mixing_output; }
+ 
+-	bool init(const std::string &model_name);
++	bool init(const std::string &model_name, const std::shared_ptr<aerotwin_gps::CallbackGate> &gate);
+ 
+ 	void stop()
+ 	{
+@@ -77,7 +78,7 @@ private:
+ 	void wheelSpeedCallback(const gz::msgs::Actuators &actuators);
+ 
+ 	gz::transport::Node &_node;
+-	pthread_mutex_t _node_mutex;
++	pthread_mutex_t _node_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ 	MixingOutput _mixing_output{"SIM_GZ_WH", MAX_ACTUATORS, *this, MixingOutput::SchedulingPolicy::Auto, false, false};
+ 
 diff --git a/src/modules/simulation/gz_bridge/GpsAcquisitionObserver.cpp b/src/modules/simulation/gz_bridge/GpsAcquisitionObserver.cpp
 new file mode 100644
-index 0000000..1155904
+index 0000000..907a019
 --- /dev/null
 +++ b/src/modules/simulation/gz_bridge/GpsAcquisitionObserver.cpp
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,315 @@
 +#include "GpsAcquisitionObserver.hpp"
 +#include <algorithm>
 +#include <cerrno>
@@ -239,7 +693,7 @@ index 0000000..1155904
 +Observer::~Observer() { stop(); }
 +bool Observer::start(const char *topic)
 +{
-+ if (_state) { return false; }
++ if (_state || _gate->closed()) { return false; }
 + const char *enable = getenv("AEROTWIN_GPS_OBSERVER");
 + if (!enable || strcmp(enable, "0") == 0) { return true; }
 + if (strcmp(enable, "1") != 0 || !topic) { return false; }
@@ -248,7 +702,7 @@ index 0000000..1155904
 + const char *timing = getenv("AEROTWIN_GPS_TIMING");
 + if (!context || context[0] != '/' || !output || output[0] != '/' ||
 +     (timing && strcmp(timing, "0") != 0 && strcmp(timing, "1") != 0)) { return false; }
-+ auto state = std::make_unique<State>();
++ auto state = std::make_shared<State>();
 + const int config = open(context, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 + if (config < 0) { return false; }
 + struct stat st{};
@@ -268,7 +722,7 @@ index 0000000..1155904
 + if (fstat(state->fd, &st) != 0 || !S_ISFIFO(st.st_mode)) { close(state->fd); return false; }
 + state->timing = timing && strcmp(timing, "1") == 0;
 + _state = std::move(state);
-+ try { _state->thread = std::thread(&Observer::writer, this); }
++ try { _state->thread = std::thread(&Observer::writer, _state.get()); }
 + catch (...) { close(_state->fd); _state.reset(); return false; }
 + // Writer signals ready only after header commit (and blocks SIGPIPE in its own thread).
 + const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -277,24 +731,41 @@ index 0000000..1155904
 + _enabled.store(true);
 + return true;
 +}
++Observer::Ticket::Ticket(uint64_t id, uint64_t host, std::shared_ptr<State> value, CallbackGate::Lease admitted) :
++ ordinal(id), host_ns(host), active(true), state(std::move(value)), lease(std::move(admitted)) {}
++Observer::Ticket::Ticket(Ticket &&other) noexcept :
++ ordinal(other.ordinal), host_ns(other.host_ns), active(other.active), finished(other.finished),
++ state(std::move(other.state)), lease(std::move(other.lease)) { other.active = false; }
++Observer::Ticket::~Ticket()
++{
++ // An admitted operation abandoned without finish is explicit loss, never silence.
++ if (active && !finished) { state->overflow.fetch_add(1); state->errors.fetch_add(1); }
++ // lease is released after this body and before state, so stop sees final counters.
++}
 +Observer::Ticket Observer::begin()
 +{
 + if (!_enabled.load(std::memory_order_acquire)) { return {}; }
-+ const auto id = _state->callbacks.fetch_add(1);
-+ if (id == UINT64_MAX) { _state->errors.fetch_add(1); _enabled.store(false); return {}; }
-+ return {id, _state->timing ? hostNow() : 0, true};
++ auto lease = CallbackGate::enter(_gate);
++ if (!lease) { return {}; } // never touch _state after closed admission
++ const auto state = _state;
++ const auto id = state->callbacks.fetch_add(1);
++ if (id == UINT64_MAX) { state->errors.fetch_add(1); _enabled.store(false); }
++ return Ticket(id, state->timing ? hostNow() : 0, state, std::move(lease));
 +}
 +void Observer::finish(const Ticket &ticket, const gz::msgs::NavSat &msg, uint64_t assigned,
 +                      const sensor_gps_s *gps, bool published, int instance)
 +{
 + if (!ticket.active) { return; }
++ if (ticket.finished) { ticket.state->errors.fetch_add(1); return; }
++ ticket.finished = true;
++ const auto &state = ticket.state;
 + Record r{};
 + memcpy(r.data(), "EVT1", 4);
-+ memcpy(r.data() + 8, _state->header.data() + 480, 32);
++ memcpy(r.data() + 8, state->header.data() + 480, 32);
 + put(r.data() + 40, ticket.ordinal, 8);
 + put(r.data() + 72, assigned, 8);
 + bool valid = msg.has_header() && msg.header().has_stamp() && msg.header().data_size() <= 16 &&
-+              msg.frame_id().size() < 64 && msg.frame_id() == reinterpret_cast<const char *>(_state->header.data() + 176);
++              msg.frame_id().size() < 64 && msg.frame_id() == reinterpret_cast<const char *>(state->header.data() + 176);
 + uint64_t seq = 0;
 + unsigned sequences = 0;
 + if (valid) {
@@ -324,76 +795,78 @@ index 0000000..1155904
 +  put(r.data() + 148, gps->device_id, 4); r[152] = gps->fix_type; r[153] = gps->satellites_used;
 +  r[155] = published ? 1 : 0; r[156] = gps->vel_ned_valid ? 1 : 0;
 + }
-+ if (!valid) { r[154] = 3; _state->invalid.fetch_add(1); }
++ if (!valid) { r[154] = 3; state->invalid.fetch_add(1); }
 + put(r.data() + 160, ticket.host_ns, 8);
-+ if (_state->timing) { put(r.data() + 168, hostNow(), 8); put(r.data() + 176, hostNow(), 8); }
-+ const uint64_t before = _state->timing ? hostNow() : 0;
-+ const bool queued = _state->queue.push(r);
-+ if (_state->timing) {
++ if (state->timing) { put(r.data() + 168, hostNow(), 8); put(r.data() + 176, hostNow(), 8); }
++ const uint64_t before = state->timing ? hostNow() : 0;
++ const bool queued = state->queue.push(r);
++ if (state->timing) {
 +  const uint64_t after = hostNow();
 +  const auto maximum = [](std::atomic<uint64_t> &value, uint64_t sample) {
 +   auto old = value.load();
 +   if (sample > old && !value.compare_exchange_strong(old, sample)) { value.store(UINT64_MAX); }
 +  };
-+  maximum(_state->queue_max, after >= before && before ? after - before : UINT64_MAX);
-+  maximum(_state->callback_max, after >= ticket.host_ns && ticket.host_ns ? after - ticket.host_ns : UINT64_MAX);
++  maximum(state->queue_max, after >= before && before ? after - before : UINT64_MAX);
++  maximum(state->callback_max, after >= ticket.host_ns && ticket.host_ns ? after - ticket.host_ns : UINT64_MAX);
 + }
-+ if (!queued) { _state->overflow.fetch_add(1); return; }
-+ _state->enqueued.fetch_add(1);
-+ const auto depth = std::min(_state->queue.size(), Queue::Capacity);
-+ auto high = _state->high.load();
++ if (!queued) { state->overflow.fetch_add(1); return; }
++ state->enqueued.fetch_add(1);
++ const auto depth = std::min(state->queue.size(), Queue::Capacity);
++ auto high = state->high.load();
 + // One attempt only; conservative high-water upper bound corrected by writer too.
-+ if (depth > high) { if (!_state->high.compare_exchange_strong(high, depth)) { _state->high.store(Queue::Capacity); } }
++ if (depth > high) { if (!state->high.compare_exchange_strong(high, depth)) { state->high.store(Queue::Capacity); } }
 +}
-+void Observer::writer()
++void Observer::writer(State *state)
 +{
 + sigset_t blocked;
 + sigemptyset(&blocked); sigaddset(&blocked, SIGPIPE);
 + pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
-+ const auto writeOne = [this](const uint8_t *p, size_t n) {
-+  const auto result = write(_state->fd, p, n);
++ const auto writeOne = [state](const uint8_t *p, size_t n) {
++  const auto result = write(state->fd, p, n);
 +  if (result == static_cast<ssize_t>(n)) { return 1; }
 +  if (result < 0 && (errno == EAGAIN || errno == EINTR)) { return 0; }
-+  _state->errors.fetch_add(1); return -1;
++  state->errors.fetch_add(1); return -1;
 + };
-+ const bool header = writeOne(_state->header.data(), 512) == 1;
-+ _state->header_ok.store(header); _state->ready.store(true);
-+ if (!header) { _state->errors.fetch_add(1); return; }
++ const bool header = writeOne(state->header.data(), 512) == 1;
++ state->header_ok.store(header); state->ready.store(true);
++ if (!header) { state->errors.fetch_add(1); return; }
 + uint32_t checksum = 0xffffffffU;
 + Record pending{};
 + bool have = false;
 + auto deadline = std::chrono::steady_clock::time_point::max();
 + while (true) {
-+  if (_state->stopping.load() && deadline == std::chrono::steady_clock::time_point::max()) {
++  if (state->stopping.load() && deadline == std::chrono::steady_clock::time_point::max()) {
 +   deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 +  }
-+  if (!have) { have = _state->queue.pop(pending); }
++  if (!have) { have = state->queue.pop(pending); }
 +  if (have) {
 +   const auto result = writeOne(pending.data(), pending.size());
 +   if (result < 0) { break; }
 +   if (result == 1) {
 +    checksum = crc(checksum, pending.data(), pending.size());
-+    _state->drained.fetch_add(1); have = false; continue;
++    state->drained.fetch_add(1); have = false; continue;
 +   }
-+  } else if (_state->stopping.load() && _state->queue.size() == 0) { break; }
-+  if (std::chrono::steady_clock::now() >= deadline) { _state->errors.fetch_add(1); break; }
++  } else if (state->stopping.load() && state->queue.size() == 0) { break; }
++  if (std::chrono::steady_clock::now() >= deadline) { state->errors.fetch_add(1); break; }
 +  sleepBriefly();
 + }
 + std::array<uint8_t, 128> footer{};
-+ memcpy(footer.data(), "ATGPSF1\0", 8); memcpy(footer.data() + 8, _state->header.data() + 480, 32);
-+ const uint64_t values[] = {_state->callbacks.load(), _state->enqueued.load(), _state->drained.load(),
-+  _state->overflow.load(), _state->invalid.load(), _state->errors.load(), _state->high.load(),
-+  uint64_t(have || _state->queue.size() != 0)};
++ memcpy(footer.data(), "ATGPSF1\0", 8); memcpy(footer.data() + 8, state->header.data() + 480, 32);
++ const uint64_t values[] = {state->callbacks.load(), state->enqueued.load(), state->drained.load(),
++  state->overflow.load(), state->invalid.load(), state->errors.load(), state->high.load(),
++  uint64_t(have || state->queue.size() != 0)};
 + for (unsigned i = 0; i < 8; ++i) { put(footer.data() + 40 + i * 8, values[i], 8); }
-+ put(footer.data() + 108, _state->queue_max.load(), 8);
-+ put(footer.data() + 116, _state->callback_max.load(), 8);
++ put(footer.data() + 108, state->queue_max.load(), 8);
++ put(footer.data() + 116, state->callback_max.load(), 8);
 + put(footer.data() + 104, crc(checksum, footer.data(), footer.size()) ^ 0xffffffffU, 4);
 + // No retry forever at shutdown: missing footer always invalidates evidence.
 + writeOne(footer.data(), footer.size());
 +}
 +void Observer::stop()
 +{
-+ _enabled.store(false);
++ _enabled.store(false, std::memory_order_release);
++ _gate->close();
++ _gate->wait(); // release of every ticket happens-before final counters/drain
 + if (!_state) { return; }
 + _state->stopping.store(true);
 + if (_state->thread.joinable()) { _state->thread.join(); }
@@ -403,12 +876,13 @@ index 0000000..1155904
 +}
 diff --git a/src/modules/simulation/gz_bridge/GpsAcquisitionObserver.hpp b/src/modules/simulation/gz_bridge/GpsAcquisitionObserver.hpp
 new file mode 100644
-index 0000000..61fd928
+index 0000000..38b9417
 --- /dev/null
 +++ b/src/modules/simulation/gz_bridge/GpsAcquisitionObserver.hpp
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,63 @@
 +// Validation-only acquisition evidence; excluded unless AEROTWIN_GPS_OBSERVER is enabled.
 +#pragma once
++#include "CallbackGate.hpp"
 +#include <array>
 +#include <atomic>
 +#include <cstdint>
@@ -434,23 +908,38 @@ index 0000000..61fd928
 + std::atomic<uint64_t> _head{0}, _tail{0};
 +};
 +class Observer {
++ struct State;
 +public:
-+ struct Ticket { uint64_t ordinal{0}, host_ns{0}; bool active{false}; };
++ struct Ticket {
++  uint64_t ordinal{0}, host_ns{0};
++  bool active{false};
++  mutable bool finished{false};
++  std::shared_ptr<State> state;
++  CallbackGate::Lease lease;
++  Ticket() = default;
++  Ticket(uint64_t id, uint64_t host, std::shared_ptr<State> value, CallbackGate::Lease admitted);
++  Ticket(const Ticket &) = delete;
++  Ticket &operator=(const Ticket &) = delete;
++  Ticket(Ticket &&other) noexcept;
++  Ticket &operator=(Ticket &&) = delete;
++  ~Ticket();
++ };
 + Observer();
 + ~Observer();
 + Observer(const Observer &) = delete;
 + Observer &operator=(const Observer &) = delete;
 + bool start(const char *topic);
 + Ticket begin();
-+ void finish(const Ticket &ticket, const gz::msgs::NavSat &msg, uint64_t assigned,
++ static void finish(const Ticket &ticket, const gz::msgs::NavSat &msg, uint64_t assigned,
 +             const sensor_gps_s *gps, bool published, int instance);
-+ // Caller must quiesce subscription callbacks before stop/destruction.
++ // Serialized owner control: start once, stop idempotently. Do not stop from a ticket holder.
++ // begin is safe concurrently with stop while the Observer object remains alive.
 + void stop();
 + bool enabled() const { return _enabled.load(); }
 +private:
-+ struct State;
-+ std::unique_ptr<State> _state;
++ std::shared_ptr<State> _state;
++ std::shared_ptr<CallbackGate> _gate{std::make_shared<CallbackGate>()};
 + std::atomic<bool> _enabled{false};
-+ void writer();
++ static void writer(State *state);
 +};
 +}
